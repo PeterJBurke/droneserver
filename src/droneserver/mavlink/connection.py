@@ -362,7 +362,11 @@ async def connect_drone_background(
     connector: "MAVLinkConnector | None" = None,
 ):
     """Connect to drone in the background without blocking server startup"""
-    connection_string = f"{protocol}://{address}:{port}"
+    # MAVSDK 3.x deprecated plain udp:// and (measured on the Jetson, mavsdk
+    # 3.0.1) mavsdk_server then never binds the port. udpin:// is the 3.x
+    # spelling of the old "listen on this address" meaning of udp://.
+    scheme = "udpin" if protocol == "udp" else protocol
+    connection_string = f"{scheme}://{address}:{port}"
     logger.info("Background: Connecting to drone...")
     logger.info("  Protocol: %s", protocol.upper())
     logger.info("  Target: %s:%s", address, port)

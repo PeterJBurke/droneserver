@@ -351,7 +351,12 @@ PROVIDERS: dict[str, ProviderSpec] = {
     # OpenAI-shaped surface; Ollama ignores the API key but the plumbing
     # requires an env var, so set OLLAMA_API_KEY to any value. Port 11434 is
     # Ollama's default; bound to the Mac's tailnet address only.
-    "ollama": ProviderSpec("ollama", "openai", "http://100.78.107.27:11434/v1", "OLLAMA_API_KEY"),
+    # 2026-11 onboard work: default is now Ollama on THIS machine (the Jetson
+    # flies Qwen locally). OLLAMA_BASE_URL overrides it, e.g. the old tailnet
+    # Mac at http://100.78.107.27:11434/v1.
+    "ollama": ProviderSpec(
+        "ollama", "openai", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"), "OLLAMA_API_KEY"
+    ),
     # Aggregator: last resort, per the Plan 04 routing policy.
     "openrouter": ProviderSpec("openrouter", "openai", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
 }

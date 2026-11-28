@@ -70,6 +70,7 @@ import asyncio
 import contextlib
 import csv
 import json
+import os
 import statistics
 import time
 import traceback
@@ -1230,6 +1231,7 @@ async def _run_trial(
         try:
             await session.__aenter__()
             tools: list[ToolSpec] = await session.list_tools()
+            tools = _apply_tool_allowlist(tools, log)
             model = open_session(config.model_spec, **config.model_options)
             run = await run_agent(
                 model=model,
@@ -1424,6 +1426,31 @@ async def _finalize_capture(
         return f"degraded[finalize failed: {type(e).__name__}: {e}]"
     return check.status
 
+
+
+def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
+    """Show the model only the tools named in ``LLM_TOOL_ALLOWLIST``.
+
+    Added for the onboard Jetson work: a 1.7B-4B local model cannot reason
+    over all ~98 tool schemas (~10k prompt tokens on every turn), so the
+    operator can hand it a short list instead. Unset or empty = the whole
+    list, exactly as before. The agent loop already refuses any call to a
+    tool it was not shown, so a hidden tool cannot be reached by guessing its
+    name, and the server's safety layer still checks every call that is sent.
+    This narrows what the model is *told*; it is a disclosed deviation from
+    "the model is handed the whole real tool list" (prompts.py) and is
+    printed in every trial log.
+    """
+    raw = os.environ.get("LLM_TOOL_ALLOWLIST", "")
+    wanted = [name.strip() for name in raw.split(",") if name.strip()]
+    if not wanted:
+        return tools
+    kept = [t for t in tools if t.name in wanted]
+    missing = sorted(set(wanted) - {t.name for t in kept})
+    log(f"    tool allowlist: showing the model {len(kept)} of {len(tools)} tools: {', '.join(t.name for t in kept)}")
+    if missing:
+        log(f"    tool allowlist: not on this server (ignored): {', '.join(missing)}")
+    return kept
 
 def _log_event(log, kind: str, item) -> None:
     if kind == "call":
