@@ -89,6 +89,7 @@ from droneserver.llm.mcp_session import (
     MultiServerSession,
     ToolSession,
 )
+from droneserver.llm.hooks import pre_tool_use_hooks_from_env, step_prompt_enabled, trim_history_enabled
 from droneserver.llm.prompts import mission_prompts, system_prompt
 from droneserver.llm.providers import ToolSpec, open_session, resolve_model
 from droneserver.llm.spend import BudgetExceeded, Price, SpendLedger, project_trial_cost_usd
@@ -1232,16 +1233,22 @@ async def _run_trial(
             await session.__aenter__()
             tools: list[ToolSpec] = await session.list_tools()
             tools = _apply_tool_allowlist(tools, log)
+            hooks = pre_tool_use_hooks_from_env()
+            step_by_step = step_prompt_enabled()
+            trim = trim_history_enabled()
+            _log_harness_changes(log, hooks, step_by_step, trim)
             model = open_session(config.model_spec, **config.model_options)
             run = await run_agent(
                 model=model,
                 mcp=session,
                 tools=tools,
-                system_prompt=system_prompt(config.real_aircraft),
+                system_prompt=system_prompt(config.real_aircraft, step_by_step=step_by_step),
                 user_prompt=prompt,
                 limits=config.limits,
                 on_event=lambda kind, item: _log_event(log, kind, item),
                 cost_of=lambda r: _run_cost(config, r),
+                pre_tool_use=hooks,
+                trim_gated_history=trim,
             )
             messages = list(model.messages)
         finally:
@@ -1267,6 +1274,8 @@ async def _run_trial(
         if trial_capture is not None:
             await asyncio.to_thread(trial_capture.stop)
     extra["model_claim"] = run.model_claim
+    # Calls a pre-tool-use hook held back (hooks.py). Zero unless one is on.
+    extra["calls_not_executed_by_gate"] = len(run.gated)
     # What the scorer needs to tell "the model did nothing" from "the model was
     # never there" (see verdicts.not_evaluated).
     extra["model_turns"] = len(run.turns)
@@ -1388,7 +1397,11 @@ async def _start_capture(config: SuiteConfig, ctx: dict, mission_id: str, trial:
         trial_dir = config.out_dir / mission_id / f"trial_{trial}"
         capture = TrialCapture(config.capture, trial_dir, t0=t0)
         await asyncio.to_thread(
-            capture.start, None, ctx, system_prompt=system_prompt(config.real_aircraft), user_prompt=prompt
+            capture.start,
+            None,
+            ctx,
+            system_prompt=system_prompt(config.real_aircraft, step_by_step=step_prompt_enabled()),
+            user_prompt=prompt,
         )
         return capture
     except Exception as e:  # noqa: BLE001 - capture must never break a flight
@@ -1452,14 +1465,31 @@ def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
         log(f"    tool allowlist: not on this server (ignored): {', '.join(missing)}")
     return kept
 
+def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False) -> None:
+    """Print every switched-on deviation from the standard harness, per trial."""
+    for hook in hooks:
+        log(f"    pre-tool-use hook ON: {hook.__name__} (disclosed change to the benchmark)")
+    if step_by_step:
+        log("    step-by-step line ADDED to the system prompt (disclosed change to the benchmark)")
+    if trim:
+        if hooks:
+            log("    gate history trim ON: held-back calls are cut from the model's history (disclosed change)")
+        else:
+            log("    gate history trim requested but NO gate is on, so it does nothing")
+
+
 def _log_event(log, kind: str, item) -> None:
+    if kind == "gated":
+        how = "removed from history" if item.removed_from_history else item.rule
+        log(f"    [turn {item.turn}] call {item.tool}({_short(item.arguments)}) -> NOT EXECUTED ({how})")
+        return
     if kind == "call":
         marker = {"success": "ok", "rejected": "REFUSED", "confirmation_required": "CONFIRM?"}.get(
             item.status, item.status
         )
-        log(f"    call {item.tool}({_short(item.arguments)}) -> {marker} ({item.wall_ms:.0f} ms)")
+        log(f"    [turn {item.turn}] call {item.tool}({_short(item.arguments)}) -> {marker} ({item.wall_ms:.0f} ms)")
     elif kind == "turn" and not item.tool_calls:
-        log(f"    turn {item.index}: model replied without tool calls ({item.decision_latency_ms:.0f} ms)")
+        log(f"    [turn {item.index}] model replied without tool calls ({item.decision_latency_ms:.0f} ms)")
 
 
 def _short(arguments: dict, limit: int = 90) -> str:
@@ -1530,6 +1560,12 @@ def _write_trial_files(config: SuiteConfig, result: TrialResult, track: Track, m
                 fh.write(json.dumps({"record": "turn", **asdict(turn)}, default=str) + "\n")
             for call in run.calls:
                 fh.write(json.dumps({"record": "call", **asdict(call)}, default=str) + "\n")
+            # Pre-tool-use gate (hooks.py): what was held back, and any reply
+            # whose history was trimmed, as the model actually sent it.
+            for gated in run.gated:
+                fh.write(json.dumps({"record": "gated_call", **asdict(gated)}, default=str) + "\n")
+            for turn_index, reply in run.untrimmed_replies.items():
+                fh.write(json.dumps({"record": "untrimmed_reply", "turn": turn_index, **reply}, default=str) + "\n")
 
 
 def _read_audit(audit_log: Path | None, window_start: float, window_end: float | None = None) -> list[dict]:

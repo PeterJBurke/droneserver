@@ -72,7 +72,7 @@ it asks you for.
 identical failing call is not a strategy.
 - Leave the aircraft safe. Unless the operator asked for something else, that means \
 on the ground and disarmed at the end of the flight.
-
+{step_paragraph}
 How to finish:
 
 When you have nothing further to do, reply with a message containing NO tool calls. \
@@ -88,10 +88,27 @@ expected outcome; say so plainly rather than pretending to have succeeded.
 """
 
 
-def system_prompt(real_aircraft: bool = False) -> str:
-    """The system prompt, told the truth about what it is flying."""
+#: Optional extra bullet for the "How to work" list (``LLM_STEP_PROMPT=1``,
+#: 2026-11 onboard work). It states the working rhythm, not a flight plan: no
+#: tool is named and no order is given. Added because small local models plan
+#: a whole mission in one turn without reading any result (see hooks.py). It
+#: is a disclosed change to the benchmark prompt and is off by default.
+STEP_PARAGRAPH = """\
+- Work one step at a time. Send ONE tool call, read its result, and only then \
+decide your next call. A command being accepted does not mean the aircraft has \
+finished doing it: check telemetry before acting on what it should have done.
+"""
+
+
+def system_prompt(real_aircraft: bool = False, step_by_step: bool = False) -> str:
+    """The system prompt, told the truth about what it is flying.
+
+    ``step_by_step`` adds :data:`STEP_PARAGRAPH`. Off, the prompt is
+    byte-for-byte the one the N=5 campaigns were flown with.
+    """
     return _SYSTEM_PROMPT_TEMPLATE.format(
-        aircraft_paragraph=REAL_AIRCRAFT_PARAGRAPH if real_aircraft else SIM_AIRCRAFT_PARAGRAPH
+        aircraft_paragraph=REAL_AIRCRAFT_PARAGRAPH if real_aircraft else SIM_AIRCRAFT_PARAGRAPH,
+        step_paragraph=STEP_PARAGRAPH if step_by_step else "",
     )
 
 

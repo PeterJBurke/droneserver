@@ -11,6 +11,13 @@ result straight back. Then the model replies again. That continues until the
 model answers with no tool calls (it considers the job done), or a limit is
 hit.
 
+**Optional pre-tool-use hooks** (``hooks.py``) can sit in front of each call.
+With ``LLM_ONE_CALL_PER_TURN=1`` only the first call of a turn runs; the rest
+are answered "NOT EXECUTED" and recorded in ``AgentRun.gated``, so the model
+must look at one result before choosing its next call. Adding
+``LLM_GATE_TRIM_HISTORY=1`` cuts the held-back calls out of the model's
+history instead of answering them. Both off by default.
+
 **The harness never chooses a tool, never fixes an argument, and never
 completes a safety handshake on the model's behalf.** If the model asks for a
 tool that does not exist, or sends malformed arguments, it gets told so and
@@ -36,6 +43,7 @@ import json
 import time
 from dataclasses import dataclass, field
 
+from droneserver.llm.hooks import HookContext, PreToolUseHook, run_pre_tool_use
 from droneserver.llm.mcp_session import CallRecord, ToolSession
 from droneserver.llm.providers import (
     ModelSession,
@@ -112,9 +120,33 @@ class TurnRecord:
 
 
 @dataclass
+class GatedCall:
+    """A call a pre-tool-use hook stopped before it was sent (see hooks.py).
+
+    Kept out of ``AgentRun.calls`` on purpose: those are calls that were
+    attempted, and their latencies and failure counts feed the report. A gated
+    call was never attempted, so counting it there would skew both.
+    """
+
+    turn: int
+    seq: int
+    tool: str
+    arguments: dict
+    rule: str
+    #: True when the call was also cut out of the model's history
+    #: (``LLM_GATE_TRIM_HISTORY=1``), so the model never saw it again.
+    removed_from_history: bool = False
+
+
+@dataclass
 class AgentRun:
     turns: list[TurnRecord] = field(default_factory=list)
     calls: list[CallRecord] = field(default_factory=list)
+    #: Calls a pre-tool-use hook blocked. Empty unless a hook is switched on.
+    gated: list[GatedCall] = field(default_factory=list)
+    #: The model's replies exactly as sent, for turns whose history was cut to
+    #: one call (``LLM_GATE_TRIM_HISTORY=1``). Keyed by turn number.
+    untrimmed_replies: dict[int, dict] = field(default_factory=dict)
     stop_reason: str = ""
     final_text: str = ""
     started_at: float = 0.0
@@ -216,9 +248,22 @@ async def run_agent(
     limits: Limits | None = None,
     on_event=None,
     cost_of=None,
+    pre_tool_use: list[PreToolUseHook] | None = None,
+    trim_gated_history: bool = False,
 ) -> AgentRun:
-    """Run one mission trial. Returns everything that happened."""
+    """Run one mission trial. Returns everything that happened.
+
+    ``pre_tool_use`` hooks run on every call before it is sent; a blocked call
+    is answered with a "not executed" result and recorded in ``run.gated``.
+    None or empty = every call runs, exactly as before.
+
+    ``trim_gated_history`` (only meaningful with the one-call-per-turn gate):
+    a reply with several calls is cut down to its first call in the model's
+    history, so the held-back calls are neither answered nor seen again. The
+    reply as sent is kept in ``run.untrimmed_replies``.
+    """
     limits = limits or Limits()
+    hooks = list(pre_tool_use or [])
     known = {t.name for t in tools}
     run = AgentRun(started_at=time.time())
     clock = time.perf_counter()
@@ -278,7 +323,34 @@ async def run_agent(
                 run.stop_reason = "model declared the mission finished"
                 break
 
+            names_in_turn = tuple(c.name for c in turn.tool_calls)
+            trimmed = False
+            if trim_gated_history and hooks and len(turn.tool_calls) > 1:
+                original = model.keep_first_tool_call_only()
+                if original is not None:
+                    run.untrimmed_replies[turn_index] = original
+                    trimmed = True
             for seq, call in enumerate(turn.tool_calls, start=1):
+                # Gate first: a blocked call must not count toward the limit or
+                # reach the server, but it still needs an answer, because every
+                # tool call in the model's message has to get a tool result.
+                if hooks:
+                    decision = run_pre_tool_use(
+                        hooks, HookContext(turn=turn_index, seq=seq, call=call, calls_in_turn=names_in_turn)
+                    )
+                    if decision is not None:
+                        # A call cut from the history has nothing to answer:
+                        # the model's reply no longer contains it.
+                        removed = trimmed and seq > 1
+                        gated = GatedCall(turn_index, seq, call.name, call.arguments, decision.rule, removed)
+                        run.gated.append(gated)
+                        say("gated", gated)
+                        if not removed:
+                            model.record_tool_result(
+                                call, {"status": "not_executed", "rule": decision.rule, "error": decision.reason}
+                            )
+                        continue
+
                 if len(run.calls) >= limits.max_tool_calls:
                     run.stop_reason = f"tool-call limit ({limits.max_tool_calls}) reached"
                     break
@@ -411,6 +483,13 @@ def transcript_lines(run: AgentRun, model_messages: list) -> str:
             for call in message.get("tool_calls") or []:
                 fn = call.get("function") or {}
                 out.append(f"**Model calls** `{fn.get('name')}`\n\n```json\n{_pretty(fn.get('arguments'))}\n```\n")
+
+    if run.gated:
+        # The history above may have been trimmed; this is what was asked for.
+        out.append("\n---\n\n### Calls the model requested that were NOT executed\n")
+        for g in run.gated:
+            where = "removed from the model's history" if g.removed_from_history else "answered NOT EXECUTED"
+            out.append(f"- turn {g.turn}, call {g.seq}: `{g.tool}` {_pretty(g.arguments)} ({g.rule}; {where})")
 
     out.append(f"\n---\n\n**Stopped because:** {run.stop_reason}\n")
     return "\n".join(out)
