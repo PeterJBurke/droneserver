@@ -52,6 +52,17 @@ class Settings(BaseSettings):
     # Flight logging
     flight_log_dir: Path = REPO_ROOT / "flight_logs"
 
+    #: ``LAND_WAIT_FOR_GROUND=1``: ``land`` blocks until the autopilot reports
+    #: the aircraft on the ground (as ``takeoff`` blocks until it reaches
+    #: altitude), then reports whether the motors are still armed. Off by
+    #: default, so the tool is byte-for-byte the benchmarked one; turning it on
+    #: is a disclosed change to the benchmark. Added for small onboard models
+    #: (Qwen3 1.7B) that never poll after ``land`` and stop mid-descent.
+    land_wait_for_ground: bool = False
+    #: Give up waiting after this many seconds and say the landing is still in
+    #: progress. A 20 m ArduPilot landing takes about 30 s.
+    land_wait_timeout_s: float = 120.0
+
 
 def get_settings() -> Settings:
     """Read settings fresh from the environment.
