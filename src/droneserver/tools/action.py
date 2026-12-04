@@ -17,6 +17,7 @@ from droneserver.telemetry.flight_log import (
     log_tool_output,
     logger,
 )
+from droneserver.config import get_settings
 from droneserver.telemetry.ground import ground_evidence, height_above_launch_m, settled_on_ground
 from droneserver.telemetry.ground_stream import read_ground_topics, read_in_air
 from droneserver.telemetry.home import read_home
@@ -699,6 +700,12 @@ async def land(ctx: Context, force: bool = False) -> dict:
     log_mavlink_cmd("drone.action.land")
     await drone.action.land()
 
+    settings = get_settings()
+    if settings.land_wait_for_ground:
+        result = await _wait_for_touchdown(drone, settings.land_wait_timeout_s)
+        log_tool_output(result)
+        return result
+
     result = {
         "status": "success",
         "message": "Landing initiated",
@@ -706,6 +713,78 @@ async def land(ctx: Context, force: bool = False) -> dict:
     }
     log_tool_output(result)
     return result
+
+
+#: Seconds between ground-state reads while ``land`` waits for touchdown.
+_LAND_POLL_S = 1.0
+#: After touchdown, how long to wait for ArduPilot's own disarm (LAND mode
+#: disarms on landing detection, normally within a few seconds).
+_LAND_DISARM_GRACE_S = 10.0
+
+
+async def _wait_for_touchdown(drone, timeout_s: float) -> dict:
+    """Block until the autopilot says the aircraft is on the ground (``LAND_WAIT_FOR_GROUND``).
+
+    Touchdown is the autopilot's own landed state (``ground_evidence``), never
+    an altitude reading. "Unknown" is not "landed": an unreadable state keeps
+    waiting until the timeout, which then reports the landing as still in
+    progress rather than claiming it finished.
+    """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    deadline = started + timeout_s
+    landed_state, in_air = None, None
+    while True:
+        landed_state, in_air = await read_ground_topics(drone, _READ_TIMEOUT_S)
+        if ground_evidence(landed_state, in_air) is True:
+            break
+        if loop.time() >= deadline:
+            waited = round(loop.time() - started, 1)
+            return {
+                "status": "in_progress",
+                "message": f"Landing commanded, but the aircraft has NOT reported touchdown after {waited} s.",
+                "touched_down": False,
+                "landed_state": landed_state,
+                "in_air": in_air,
+                "waited_s": waited,
+                "next_step": (
+                    "The aircraft may still be descending. Call get_landed_state until it reads ON_GROUND "
+                    "before disarming or declaring the landing finished."
+                ),
+            }
+        await asyncio.sleep(_LAND_POLL_S)
+
+    touchdown_s = round(loop.time() - started, 1)
+    armed = None
+    grace_end = loop.time() + _LAND_DISARM_GRACE_S
+    while True:
+        armed, _ = await _read_ground_state(drone)
+        if armed is False or loop.time() >= grace_end:
+            break
+        await asyncio.sleep(_LAND_POLL_S)
+
+    if armed is False:
+        next_step = (
+            "Landing is complete and the autopilot has already disarmed the motors. "
+            "No disarm_drone call is needed."
+        )
+    elif armed is True:
+        next_step = "The aircraft is on the ground but still armed. Call disarm_drone() to stop the motors."
+    else:
+        next_step = (
+            "The aircraft is on the ground; its armed state could not be read. "
+            "Call disarm_drone() if the motors may still be armed."
+        )
+    return {
+        "status": "success",
+        "message": f"Landed: the autopilot reports the aircraft on the ground after {touchdown_s} s.",
+        "touched_down": True,
+        "landed_state": landed_state,
+        "in_air": False,
+        "armed": armed,
+        "waited_s": touchdown_s,
+        "next_step": next_step,
+    }
 
 
 @mcp.tool()

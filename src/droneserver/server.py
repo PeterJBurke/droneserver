@@ -75,6 +75,11 @@ def run_sse() -> None:
     logger.info("MAVLink MCP Server - HTTP/SSE Mode")
     logger.info("=" * 60)
     logger.info(f"Starting SSE server on {host}:{port}")
+    if settings.land_wait_for_ground:
+        logger.info(
+            f"LAND_WAIT_FOR_GROUND ON: land waits for touchdown (timeout {settings.land_wait_timeout_s:.0f}s) "
+            "(disclosed change to the benchmark)"
+        )
     logger.info("")
     logger.info("⚠️  IMPORTANT: Use /sse (not /mcp/sse)")
     logger.info(f"   Server will start on port {port}")
